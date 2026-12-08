@@ -1,0 +1,10 @@
+{
+    "geode": "6.0.0",
+    "gd": { "win": "2.2091", "android": "2.2091" },
+    "id": "tuonome.blender3d",
+    "name": "Blender 3D Editor",
+    "version": "v1.0.0",
+    "developer": "TuoNome",
+    "description": "Forme e pennello 3D nell'editor, in stile Blender.",
+    "tags": ["editor", "offline", "content"]
+}
