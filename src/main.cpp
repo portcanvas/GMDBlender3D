@@ -5,6 +5,7 @@
 #include <cmath>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace geode::prelude;
@@ -29,18 +30,11 @@ V3 norm(V3 a) {
 
 struct Shape {
     int type = Cube;
-    int color = 0;
+    int cr = 170, cg = 170, cb = 175;  // colore RGB 0-255
     float thick = 5.f;
     V3 pos, rot;
     V3 scale{1, 1, 1};
     std::vector<V3> pts;  // solo per il pennello (relativi a pos)
-};
-
-struct Face {
-    std::vector<V3> v;
-    int color = 0;
-    bool selected = false;
-    float depth = 0;
 };
 
 // anello orizzontale di raggio r all'altezza y
@@ -151,10 +145,6 @@ CCPoint project(Shape const& s, V3 world) {
 }
 
 void render(CCDrawNode* node, std::vector<Shape> const& shapes, int selected) {
-    static const float palette[6][3] = {
-        {.65f, .65f, .68f}, {.95f, .25f, .25f}, {.25f, .85f, .35f},
-        {.25f, .5f, 1.f}, {1.f, .8f, .15f}, {.75f, .35f, .95f}
-    };
     node->clear();
 
     struct Poly { std::vector<CCPoint> p; ccColor4F fill; float depth; bool sel; };
@@ -190,8 +180,7 @@ void render(CCDrawNode* node, std::vector<Shape> const& shapes, int selected) {
             if (std::abs(area) < 1.f) continue;
             // ordine sempre antiorario
             if (area < 0) std::reverse(poly.p.begin(), poly.p.end());
-            auto c = palette[s.color % 6];
-            poly.fill = {c[0] * shade, c[1] * shade, c[2] * shade, 1.f};
+            poly.fill = {s.cr / 255.f * shade, s.cg / 255.f * shade, s.cb / 255.f * shade, 1.f};
             poly.depth = depth / w.size();
             poly.sel = i == selected;
             polys.push_back(std::move(poly));
@@ -215,7 +204,7 @@ std::string serialize(std::vector<Shape> const& shapes) {
     std::ostringstream o;
     o << shapes.size() << ' ';
     for (auto const& s : shapes) {
-        o << s.type << ' ' << s.color << ' ' << s.thick << ' ';
+        o << s.type << ' ' << s.cr << ' ' << s.cg << ' ' << s.cb << ' ' << s.thick << ' ';
         for (V3 v : {s.pos, s.rot, s.scale}) o << v.x << ' ' << v.y << ' ' << v.z << ' ';
         o << s.pts.size() << ' ';
         for (auto v : s.pts) o << v.x << ' ' << v.y << ' ' << v.z << ' ';
@@ -230,7 +219,7 @@ std::vector<Shape> load(GJGameLevel* level) {
     in >> count;
     for (size_t i = 0; i < count && in; i++) {
         Shape s;
-        in >> s.type >> s.color >> s.thick;
+        in >> s.type >> s.cr >> s.cg >> s.cb >> s.thick;
         for (V3* v : {&s.pos, &s.rot, &s.scale}) in >> v->x >> v->y >> v->z;
         size_t n = 0;
         in >> n;
@@ -256,11 +245,22 @@ CCDrawNode* makeCanvas(CCNode* objectLayer) {
 
 // ---------------------------------------------------------------- editor
 
-enum Action {
-    // 0..5 = aggiungi forma (stesso ordine di m3d::Type)
-    ToolBrush = 10, ToolSelect, ToolMove, ToolRotate, ToolScale, ToolView,
-    AxisAll = 20, AxisX, AxisY, AxisZ,
-    ActDuplicate = 30, ActDelete, ActColor, ActThick, ActUndo, ActReset
+// numeri dei pulsanti: 0..5 = aggiungi forma (stesso ordine di m3d::Type)
+enum Act {
+    ToolBrush = 10, ToolSelect, ToolMove, ToolRotate, ToolHand,
+    PageShapes = 20, PageEdit, PageColor,
+    ActDuplicate = 30, ActDelete, ActUndo,
+    // ogni coppia: numero pari = meno, numero dispari = piu
+    AdjSize = 100, AdjWidth = 102, AdjHeight = 104, AdjDepth = 106,
+    AdjMoveZ = 108, AdjRotY = 110, AdjRotX = 112, AdjRotZ = 114, AdjThick = 116,
+    Preset = 200
+};
+
+constexpr float PX = 8.f, PY = 88.f, PW = 210.f, PH = 215.f;  // posizione e misura del pannello
+
+static const int PRESETS[12][3] = {
+    {255, 60, 60}, {255, 150, 40}, {255, 225, 50}, {150, 230, 50}, {40, 200, 90}, {40, 215, 215},
+    {50, 120, 255}, {150, 80, 240}, {240, 90, 200}, {255, 255, 255}, {150, 150, 155}, {25, 25, 30}
 };
 
 class $modify(My3DEditorUI, EditorUI) {
@@ -268,14 +268,22 @@ class $modify(My3DEditorUI, EditorUI) {
         std::vector<m3d::Shape> shapes;
         std::vector<std::vector<m3d::Shape>> history;
         CCDrawNode* canvas = nullptr;
-        CCMenu* panel = nullptr;
+        CCNode* panel = nullptr;
+        CCNode* pages[3] = {nullptr, nullptr, nullptr};
+        ButtonSprite* tabBtn[3] = {nullptr, nullptr, nullptr};
+        std::vector<std::pair<int, ButtonSprite*>> toolBtn;
+        ButtonSprite* toggleSpr = nullptr;
+        Slider* sliders[3] = {nullptr, nullptr, nullptr};
+        CCSprite* preview = nullptr;
+        CCLabelBMFont* colorInfo = nullptr;
         bool active = false;
         bool dragging = false;
         bool passing = false;
+        bool syncing = false;
         int selected = -1;
         int tool = ToolSelect;
-        int axis = AxisAll;
-        int color = 0;
+        int page = 0;
+        int cr = 170, cg = 170, cb = 175;  // colore per le nuove forme
         float thick = 5.f;
         CCPoint start;
         m3d::Shape original;
@@ -289,66 +297,162 @@ class $modify(My3DEditorUI, EditorUI) {
         f->canvas = m3d::makeCanvas(editorLayer->m_objectLayer);
         m3d::render(f->canvas, f->shapes, -1);
 
-        auto win = CCDirector::get()->getWinSize();
-
-        auto sprite = ButtonSprite::create("3D");
-        sprite->setScale(.6f);
-        auto toggle = CCMenuItemSpriteExtra::create(sprite, this, menu_selector(My3DEditorUI::on3D));
-        toggle->setID("toggle"_spr);
-        if (auto menu = this->getChildByID("undo-menu")) {
-            menu->addChild(toggle);
-            menu->updateLayout();
-        } else {
-            auto fallback = CCMenu::create();
-            fallback->setPosition({win.width / 2, win.height - 45});
-            fallback->addChild(toggle);
-            this->addChild(fallback, 100);
-        }
-
-        f->panel = CCMenu::create();
-        f->panel->setPosition({0, 0});
-        f->panel->setVisible(false);
-        this->addChild(f->panel, 100);
-
-        const std::vector<std::vector<std::pair<char const*, int>>> rows = {
-            {{"Cubo", 0}, {"Sfera", 1}, {"Cono", 2}, {"Cilindro", 3}, {"Toro", 4}, {"Piramide", 5}},
-            {{"Pennello", ToolBrush}, {"Scegli", ToolSelect}, {"Muovi", ToolMove},
-             {"Ruota", ToolRotate}, {"Scala", ToolScale}, {"Vista", ToolView}},
-            {{"XYZ", AxisAll}, {"X", AxisX}, {"Y", AxisY}, {"Z", AxisZ}, {"Colore", ActColor}, {"Spess.", ActThick}},
-            {{"Duplica", ActDuplicate}, {"Elimina", ActDelete}, {"Annulla", ActUndo}, {"Reset", ActReset}},
-        };
-        for (size_t r = 0; r < rows.size(); r++) {
-            for (size_t c = 0; c < rows[r].size(); c++) {
-                auto spr = ButtonSprite::create(rows[r][c].first);
-                spr->setScale(.4f);
-                auto item = CCMenuItemSpriteExtra::create(spr, this, menu_selector(My3DEditorUI::onAction));
-                item->setTag(rows[r][c].second);
-                item->setPosition({win.width / 2 - 140 + c * 56.f, win.height - 70 - r * 19.f});
-                f->panel->addChild(item);
-            }
-        }
-        this->highlight();
+        this->buildToggle();
+        this->buildPanel();
         return true;
     }
 
-    // in grigio i pulsanti non attivi
-    void highlight() {
+    // il tab "3D" accanto ai tab degli oggetti
+    void buildToggle() {
         auto f = m_fields.self();
-        for (auto child : CCArrayExt<CCNode*>(f->panel->getChildren())) {
-            int tag = child->getTag();
-            bool toolOrAxis = tag >= ToolBrush && tag <= AxisZ;
-            bool on = !toolOrAxis || tag == f->tool || tag == f->axis;
-            static_cast<CCMenuItemSpriteExtra*>(child)->setColor(on ? ccc3(255, 255, 255) : ccc3(120, 120, 120));
+        auto spr = ButtonSprite::create("3D");
+        spr->setScale(.7f);
+        f->toggleSpr = spr;
+        auto item = CCMenuItemSpriteExtra::create(spr, this, menu_selector(My3DEditorUI::on3D));
+        item->setID("toggle"_spr);
+
+        CCMenu* menu = nullptr;
+        for (auto id : {"tabs-menu", "undo-menu"}) {
+            if (auto node = this->getChildByID(id)) {
+                menu = typeinfo_cast<CCMenu*>(node);
+                if (menu) break;
+            }
+        }
+        if (menu) {
+            menu->addChild(item);
+            menu->updateLayout();
+        } else {
+            auto win = CCDirector::get()->getWinSize();
+            auto fallback = CCMenu::create();
+            fallback->setPosition({win.width / 2, win.height - 45});
+            fallback->addChild(item);
+            this->addChild(fallback, 100);
         }
     }
 
-    void on3D(CCObject*) {
+    void buildPanel() {
         auto f = m_fields.self();
-        f->active = !f->active;
-        f->dragging = false;
-        f->panel->setVisible(f->active);
-        if (!f->active) f->selected = -1;
-        this->refresh();
+        f->panel = CCNode::create();
+        f->panel->setPosition({PX, PY});
+        f->panel->setVisible(false);
+        this->addChild(f->panel, 100);
+
+        auto bg = extension::CCScale9Sprite::create("square02b_001.png", CCRect(0, 0, 80, 80));
+        bg->setContentSize({PW, PH});
+        bg->setAnchorPoint({0, 0});
+        bg->setColor(ccc3(0, 0, 0));
+        bg->setOpacity(175);
+        f->panel->addChild(bg);
+
+        auto addBtn = [this](CCMenu* menu, char const* text, int tag, float x, float y, float scale) {
+            auto spr = ButtonSprite::create(text);
+            spr->setScale(scale);
+            auto item = CCMenuItemSpriteExtra::create(spr, this, menu_selector(My3DEditorUI::onButton));
+            item->setTag(tag);
+            item->setPosition({x, y});
+            menu->addChild(item);
+            return spr;
+        };
+        auto addLabel = [](CCNode* parent, char const* text, float x, float y, float scale) {
+            auto label = CCLabelBMFont::create(text, "bigFont.fnt");
+            label->setScale(scale);
+            label->setAnchorPoint({0.f, .5f});
+            label->setPosition({x, y});
+            parent->addChild(label);
+            return label;
+        };
+        auto makePage = [&]() {
+            auto root = CCNode::create();
+            auto menu = CCMenu::create();
+            menu->setPosition({0, 0});
+            root->addChild(menu);
+            f->panel->addChild(root);
+            return std::make_pair(root, menu);
+        };
+
+        // barra fissa: pagine in alto, azioni in basso
+        auto bar = CCMenu::create();
+        bar->setPosition({0, 0});
+        f->panel->addChild(bar, 5);
+        f->tabBtn[0] = addBtn(bar, "Forme", PageShapes, 38, PH - 14, .45f);
+        f->tabBtn[1] = addBtn(bar, "Modifica", PageEdit, 105, PH - 14, .45f);
+        f->tabBtn[2] = addBtn(bar, "Colore", PageColor, 172, PH - 14, .45f);
+        addBtn(bar, "Annulla", ActUndo, 38, 14, .45f);
+        addBtn(bar, "Duplica", ActDuplicate, 105, 14, .45f);
+        addBtn(bar, "Elimina", ActDelete, 172, 14, .45f);
+
+        // ---- pagina 1: forme e strumenti
+        auto p0 = makePage();
+        f->pages[0] = p0.first;
+        addLabel(p0.first, "Aggiungi una forma:", 10, PH - 34, .36f);
+        char const* names[6] = {"Cubo", "Sfera", "Cono", "Cilindro", "Toro", "Piramide"};
+        for (int i = 0; i < 6; i++) {
+            addBtn(p0.second, names[i], i, 38 + (i % 3) * 67.f, PH - 52 - (i / 3) * 20.f, .45f);
+        }
+        addLabel(p0.first, "Strumento:", 10, PH - 94, .36f);
+        f->toolBtn.push_back({ToolBrush, addBtn(p0.second, "Pennello", ToolBrush, 38, PH - 112, .45f)});
+        f->toolBtn.push_back({ToolSelect, addBtn(p0.second, "Scegli", ToolSelect, 105, PH - 112, .45f)});
+        f->toolBtn.push_back({ToolMove, addBtn(p0.second, "Muovi", ToolMove, 172, PH - 112, .45f)});
+        f->toolBtn.push_back({ToolRotate, addBtn(p0.second, "Ruota", ToolRotate, 38, PH - 132, .45f)});
+        f->toolBtn.push_back({ToolHand, addBtn(p0.second, "Mano", ToolHand, 105, PH - 132, .45f)});
+        addLabel(p0.first, "Mano = editor normale", 10, PH - 150, .28f);
+        addLabel(p0.first, "Spessore pennello", 10, PH - 168, .32f);
+        addBtn(p0.second, "-", AdjThick, 150, PH - 168, .5f);
+        addBtn(p0.second, "+", AdjThick + 1, 185, PH - 168, .5f);
+
+        // ---- pagina 2: modifica la forma scelta
+        auto p1 = makePage();
+        f->pages[1] = p1.first;
+        addLabel(p1.first, "Scegli una forma e premi:", 10, PH - 34, .32f);
+        struct Row { char const* name; int tag; };
+        const Row rows[] = {
+            {"Grandezza", AdjSize}, {"Larghezza", AdjWidth}, {"Altezza", AdjHeight},
+            {"Profondita", AdjDepth}, {"Avanti/indietro", AdjMoveZ}, {"Gira", AdjRotY},
+            {"Ribalta", AdjRotX}, {"Inclina", AdjRotZ},
+        };
+        for (int i = 0; i < 8; i++) {
+            float y = PH - 54 - i * 18.f;
+            addLabel(p1.first, rows[i].name, 10, y, .32f);
+            addBtn(p1.second, "-", rows[i].tag, 150, y, .5f);
+            addBtn(p1.second, "+", rows[i].tag + 1, 185, y, .5f);
+        }
+
+        // ---- pagina 3: colori (come il color trigger)
+        auto p2 = makePage();
+        f->pages[2] = p2.first;
+        f->colorInfo = addLabel(p2.first, "", 10, PH - 34, .32f);
+        f->preview = CCSprite::createWithSpriteFrameName("whiteSquare60_001.png");
+        f->preview->setScale(.65f);
+        f->preview->setPosition({34, PH - 80});
+        p2.first->addChild(f->preview);
+        char const* chans[3] = {"R", "G", "B"};
+        for (int i = 0; i < 3; i++) {
+            float y = PH - 58 - i * 22.f;
+            addLabel(p2.first, chans[i], 70, y, .42f);
+            auto slider = Slider::create(this, menu_selector(My3DEditorUI::onSlider), .4f);
+            slider->setPosition({140, y});
+            p2.first->addChild(slider);
+            f->sliders[i] = slider;
+        }
+        addLabel(p2.first, "Colori rapidi:", 10, PH - 130, .32f);
+        for (int i = 0; i < 12; i++) {
+            auto swatch = CCSprite::createWithSpriteFrameName("whiteSquare60_001.png");
+            swatch->setColor(ccc3(PRESETS[i][0], PRESETS[i][1], PRESETS[i][2]));
+            swatch->setScale(.4f);
+            auto item = CCMenuItemSpriteExtra::create(swatch, this, menu_selector(My3DEditorUI::onButton));
+            item->setTag(Preset + i);
+            item->setPosition({24 + (i % 6) * 32.f, PH - 152 - (i / 6) * 30.f});
+            p2.second->addChild(item);
+        }
+
+        this->showPage(0);
+    }
+
+    // ---------------------------------------------------------- stato
+
+    bool hasSelection() {
+        auto f = m_fields.self();
+        return f->selected >= 0 && f->selected < static_cast<int>(f->shapes.size());
     }
 
     void refresh() {
@@ -367,70 +471,159 @@ class $modify(My3DEditorUI, EditorUI) {
         if (f->history.size() > 30) f->history.erase(f->history.begin());
     }
 
-    bool hasSelection() {
+    void showPage(int page) {
         auto f = m_fields.self();
-        return f->selected >= 0 && f->selected < static_cast<int>(f->shapes.size());
+        f->page = page;
+        for (int i = 0; i < 3; i++) f->pages[i]->setVisible(i == page);
+        this->updateUI();
     }
 
-    void onAction(CCObject* sender) {
+    // evidenzia i pulsanti attivi e allinea il selettore colore
+    void updateUI() {
         auto f = m_fields.self();
-        if (!f->active || f->dragging) return;
-        int tag = static_cast<CCNode*>(sender)->getTag();
+        for (int i = 0; i < 3; i++) {
+            f->tabBtn[i]->setColor(i == f->page ? ccc3(255, 255, 255) : ccc3(110, 110, 110));
+        }
+        for (auto& [tag, spr] : f->toolBtn) {
+            spr->setColor(tag == f->tool ? ccc3(255, 255, 255) : ccc3(110, 110, 110));
+        }
+        f->toggleSpr->setColor(f->active ? ccc3(255, 200, 60) : ccc3(255, 255, 255));
 
-        if (tag < m3d::Stroke) {  // nuova forma al centro dello schermo
-            this->remember();
-            auto win = CCDirector::get()->getWinSize();
-            auto p = m_editorLayer->m_objectLayer->convertToNodeSpace({win.width / 2, win.height / 2});
-            m3d::Shape s;
-            s.type = tag;
-            s.color = f->color;
-            s.pos = {p.x, p.y, 0};
-            s.rot = {.45f, .6f, 0};  // inclinata, cosi si vede che e 3D
-            f->shapes.push_back(s);
-            f->selected = static_cast<int>(f->shapes.size()) - 1;
-            f->tool = ToolMove;
-        } else if (tag >= ToolBrush && tag <= ToolView) {
-            f->tool = tag;
-        } else if (tag >= AxisAll && tag <= AxisZ) {
-            f->axis = tag;
-        } else if (tag == ActColor) {
-            f->color = (f->color + 1) % 6;
-            if (this->hasSelection()) {
-                this->remember();
-                f->shapes[f->selected].color = f->color;
-            }
-        } else if (tag == ActThick) {
-            f->thick = f->thick >= 11.f ? 2.f : f->thick + 3.f;
+        f->syncing = true;
+        int r = f->cr, g = f->cg, b = f->cb;
+        if (this->hasSelection()) {
+            auto const& s = f->shapes[f->selected];
+            r = s.cr; g = s.cg; b = s.cb;
+        }
+        f->sliders[0]->setValue(r / 255.f);
+        f->sliders[1]->setValue(g / 255.f);
+        f->sliders[2]->setValue(b / 255.f);
+        f->preview->setColor(ccc3(r, g, b));
+        f->colorInfo->setString(this->hasSelection() ? "Cambia: la forma scelta" : "Cambia: le nuove forme");
+        f->syncing = false;
+    }
+
+    void on3D(CCObject*) {
+        auto f = m_fields.self();
+        f->active = !f->active;
+        f->dragging = false;
+        f->panel->setVisible(f->active);
+        if (!f->active) f->selected = -1;
+        this->updateUI();
+        this->refresh();
+    }
+
+    void setColorTo(int r, int g, int b) {
+        auto f = m_fields.self();
+        f->cr = r; f->cg = g; f->cb = b;
+        if (this->hasSelection()) {
+            auto& s = f->shapes[f->selected];
+            s.cr = r; s.cg = g; s.cb = b;
+        }
+    }
+
+    void onSlider(CCObject*) {
+        auto f = m_fields.self();
+        if (f->syncing) return;
+        int v[3];
+        for (int i = 0; i < 3; i++) {
+            v[i] = static_cast<int>(std::round(std::clamp(f->sliders[i]->getThumb()->getValue(), 0.f, 1.f) * 255.f));
+        }
+        this->setColorTo(v[0], v[1], v[2]);
+        f->preview->setColor(ccc3(v[0], v[1], v[2]));
+        this->refresh();
+        this->save();
+    }
+
+    void addShape(int type) {
+        auto f = m_fields.self();
+        this->remember();
+        auto win = CCDirector::get()->getWinSize();
+        auto p = m_editorLayer->m_objectLayer->convertToNodeSpace({win.width / 2 + 60, win.height / 2});
+        m3d::Shape s;
+        s.type = type;
+        s.cr = f->cr; s.cg = f->cg; s.cb = f->cb;
+        s.pos = {p.x, p.y, 0};
+        s.rot = {.45f, .6f, 0};  // inclinata, cosi si vede che e 3D
+        f->shapes.push_back(s);
+        f->selected = static_cast<int>(f->shapes.size()) - 1;
+        f->tool = ToolMove;
+        this->showPage(1);
+    }
+
+    void adjust(int base, bool plus) {
+        auto f = m_fields.self();
+        if (base == AdjThick) {
+            f->thick = std::clamp(f->thick + (plus ? 2.f : -2.f), 2.f, 16.f);
             if (this->hasSelection() && f->shapes[f->selected].type == m3d::Stroke) {
                 this->remember();
                 f->shapes[f->selected].thick = f->thick;
             }
+            return;
+        }
+        if (!this->hasSelection()) return;
+        this->remember();
+        auto& s = f->shapes[f->selected];
+        float k = plus ? 1.15f : 1.f / 1.15f;
+        float step = (plus ? 1.f : -1.f) * m3d::PI / 12.f;  // 15 gradi
+        auto lim = [](float v) { return std::clamp(v, .1f, 12.f); };
+        switch (base) {
+            case AdjSize: s.scale = {lim(s.scale.x * k), lim(s.scale.y * k), lim(s.scale.z * k)}; break;
+            case AdjWidth: s.scale.x = lim(s.scale.x * k); break;
+            case AdjHeight: s.scale.y = lim(s.scale.y * k); break;
+            case AdjDepth: s.scale.z = lim(s.scale.z * k); break;
+            case AdjMoveZ: s.pos.z = std::clamp(s.pos.z + (plus ? 20.f : -20.f), -300.f, 300.f); break;
+            case AdjRotY: s.rot.y += step; break;
+            case AdjRotX: s.rot.x += step; break;
+            case AdjRotZ: s.rot.z += step; break;
+            default: break;
+        }
+    }
+
+    void onButton(CCObject* sender) {
+        auto f = m_fields.self();
+        if (!f->active || f->dragging) return;
+        int tag = static_cast<CCNode*>(sender)->getTag();
+
+        if (tag < m3d::Stroke) {
+            this->addShape(tag);
+        } else if (tag >= ToolBrush && tag <= ToolHand) {
+            f->tool = tag;
+        } else if (tag >= PageShapes && tag <= PageColor) {
+            this->showPage(tag - PageShapes);
         } else if (tag == ActUndo) {
             if (!f->history.empty()) {
                 f->shapes = f->history.back();
                 f->history.pop_back();
                 f->selected = -1;
             }
-        } else if (this->hasSelection()) {
-            this->remember();
-            if (tag == ActDuplicate) {
-                auto copy = f->shapes[f->selected];
-                copy.pos.x += 30;
-                copy.pos.y += 30;
-                f->shapes.push_back(copy);
-                f->selected = static_cast<int>(f->shapes.size()) - 1;
-            } else if (tag == ActDelete) {
-                f->shapes.erase(f->shapes.begin() + f->selected);
-                f->selected = -1;
-            } else if (tag == ActReset) {
-                f->shapes[f->selected].rot = {};
-                f->shapes[f->selected].scale = {1, 1, 1};
+        } else if (tag == ActDuplicate || tag == ActDelete) {
+            if (this->hasSelection()) {
+                this->remember();
+                if (tag == ActDuplicate) {
+                    auto copy = f->shapes[f->selected];
+                    copy.pos.x += 30;
+                    copy.pos.y += 30;
+                    f->shapes.push_back(copy);
+                    f->selected = static_cast<int>(f->shapes.size()) - 1;
+                } else {
+                    f->shapes.erase(f->shapes.begin() + f->selected);
+                    f->selected = -1;
+                }
             }
+        } else if (tag >= AdjSize && tag <= AdjThick + 1) {
+            this->adjust(tag - tag % 2, tag % 2 == 1);
+        } else if (tag >= Preset && tag < Preset + 12) {
+            auto const& c = PRESETS[tag - Preset];
+            if (this->hasSelection()) this->remember();
+            this->setColorTo(c[0], c[1], c[2]);
         }
-        this->highlight();
+        this->updateUI();
         this->refresh();
         this->save();
     }
+
+    // ---------------------------------------------------------- tocco
 
     // forma sotto il dito (quella piu vicina alla camera)
     int pick(CCPoint at) {
@@ -455,14 +648,20 @@ class $modify(My3DEditorUI, EditorUI) {
 
     bool ccTouchBegan(CCTouch* touch, CCEvent* event) {
         auto f = m_fields.self();
-        // 3D spento, strumento Vista o tocco sulla barra in basso: editor normale
-        if (!f->active || f->tool == ToolView || touch->getLocation().y < 90) {
+        auto loc = touch->getLocation();
+        // tocco sul pannello: lo gestiscono i suoi pulsanti
+        if (f->active && loc.x >= PX && loc.x <= PX + PW && loc.y >= PY && loc.y <= PY + PH) {
+            f->passing = false;
+            return false;
+        }
+        // 3D spento, strumento Mano o tocco sulla barra in basso: editor normale
+        if (!f->active || f->tool == ToolHand || loc.y < 90) {
             f->passing = true;
             return EditorUI::ccTouchBegan(touch, event);
         }
         if (f->dragging) return false;  // un dito alla volta
         f->passing = false;
-        auto at = m_editorLayer->m_objectLayer->convertToNodeSpace(touch->getLocation());
+        auto at = m_editorLayer->m_objectLayer->convertToNodeSpace(loc);
         f->start = at;
         f->dragging = true;
 
@@ -470,7 +669,7 @@ class $modify(My3DEditorUI, EditorUI) {
             this->remember();
             m3d::Shape s;
             s.type = m3d::Stroke;
-            s.color = f->color;
+            s.cr = f->cr; s.cg = f->cg; s.cb = f->cb;
             s.thick = f->thick;
             s.pos = {at.x, at.y, 0};
             s.pts.push_back({0, 0, 0});
@@ -484,6 +683,7 @@ class $modify(My3DEditorUI, EditorUI) {
                 f->original = f->shapes[f->selected];
             }
         }
+        this->updateUI();
         this->refresh();
         return true;
     }
@@ -497,7 +697,6 @@ class $modify(My3DEditorUI, EditorUI) {
         auto& s = f->shapes[f->selected];
         auto const& o = f->original;
         float dx = at.x - f->start.x, dy = at.y - f->start.y;
-        int axis = f->axis;
 
         if (f->tool == ToolBrush) {
             m3d::V3 p{at.x - s.pos.x, at.y - s.pos.y, 0};
@@ -506,20 +705,12 @@ class $modify(My3DEditorUI, EditorUI) {
             s.pts.push_back(p);
         } else if (f->tool == ToolMove) {
             s = o;
-            if (axis == AxisAll || axis == AxisX) s.pos.x += dx;
-            if (axis == AxisAll || axis == AxisY) s.pos.y += dy;
-            if (axis == AxisZ) s.pos.z = std::clamp(o.pos.z + dy, -300.f, 300.f);
+            s.pos.x += dx;
+            s.pos.y += dy;
         } else if (f->tool == ToolRotate) {
             s = o;
-            if (axis == AxisAll || axis == AxisX) s.rot.x -= dy * .02f;
-            if (axis == AxisAll || axis == AxisY) s.rot.y += dx * .02f;
-            if (axis == AxisZ) s.rot.z += (dx - dy) * .02f;
-        } else if (f->tool == ToolScale) {
-            s = o;
-            float k = std::clamp(1.f + (dx + dy) / 60.f, .1f, 10.f);
-            if (axis == AxisAll || axis == AxisX) s.scale.x *= k;
-            if (axis == AxisAll || axis == AxisY) s.scale.y *= k;
-            if (axis == AxisAll || axis == AxisZ) s.scale.z *= k;
+            s.rot.y += dx * .02f;
+            s.rot.x -= dy * .02f;
         } else {
             return;
         }
@@ -536,6 +727,7 @@ class $modify(My3DEditorUI, EditorUI) {
             f->shapes.erase(f->shapes.begin() + f->selected);
             f->selected = -1;
         }
+        this->updateUI();
         this->refresh();
         this->save();
     }
