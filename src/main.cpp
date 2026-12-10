@@ -3,6 +3,8 @@
 #include <Geode/modify/PlayLayer.hpp>
 #include <algorithm>
 #include <cmath>
+#include <functional>
+#include <map>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -144,10 +146,10 @@ CCPoint project(Shape const& s, V3 world) {
     return ccp(s.pos.x + (world.x - s.pos.x) * k, s.pos.y + (world.y - s.pos.y) * k);
 }
 
-void render(CCDrawNode* node, std::vector<Shape> const& shapes, int selected) {
-    node->clear();
+struct Poly { std::vector<CCPoint> p; ccColor4F fill; float shade; float depth; bool sel; };
 
-    struct Poly { std::vector<CCPoint> p; ccColor4F fill; float depth; bool sel; };
+// tutte le facce visibili, dalla piu lontana alla piu vicina
+std::vector<Poly> buildPolys(std::vector<Shape> const& shapes, int selected) {
     std::vector<Poly> polys;
     V3 light = norm({-.4f, .7f, .6f});
 
@@ -181,6 +183,7 @@ void render(CCDrawNode* node, std::vector<Shape> const& shapes, int selected) {
             // ordine sempre antiorario
             if (area < 0) std::reverse(poly.p.begin(), poly.p.end());
             poly.fill = {s.cr / 255.f * shade, s.cg / 255.f * shade, s.cb / 255.f * shade, 1.f};
+            poly.shade = shade;
             poly.depth = depth / w.size();
             poly.sel = i == selected;
             polys.push_back(std::move(poly));
@@ -190,10 +193,90 @@ void render(CCDrawNode* node, std::vector<Shape> const& shapes, int selected) {
     std::stable_sort(polys.begin(), polys.end(), [](Poly const& a, Poly const& b) {
         return a.depth < b.depth;
     });
-    for (auto& p : polys) {
+    return polys;
+}
+
+void render(CCDrawNode* node, std::vector<Shape> const& shapes, int selected) {
+    node->clear();
+    for (auto& p : buildPolys(shapes, selected)) {
         ccColor4F border = p.sel ? ccColor4F{1.f, .55f, 0.f, 1.f} : p.fill;
         node->drawPolygon(p.p.data(), static_cast<unsigned int>(p.p.size()), p.fill, p.sel ? .5f : .15f, border);
     }
+}
+
+bool inside(std::vector<CCPoint> const& p, CCPoint q) {
+    bool in = false;
+    for (size_t i = 0, j = p.size() - 1; i < p.size(); j = i++) {
+        if (((p[i].y > q.y) != (p[j].y > q.y)) &&
+            (q.x < (p[j].x - p[i].x) * (q.y - p[i].y) / (p[j].y - p[i].y) + p[i].x)) {
+            in = !in;
+        }
+    }
+    return in;
+}
+
+// un rettangolo colorato (pezzo di una forma convertita in oggetti)
+struct Block { float x, y, w, h; int r, g, b; };
+
+// "fotografa" la forma e la trasforma in rettangoli colorati (4 tonalita di luce)
+std::vector<Block> rasterize(Shape const& s, int cells) {
+    std::vector<Block> out;
+    auto polys = buildPolys({s}, -1);
+    if (polys.empty()) return out;
+
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    for (auto const& poly : polys) for (auto const& p : poly.p) {
+        x0 = std::min(x0, p.x); x1 = std::max(x1, p.x);
+        y0 = std::min(y0, p.y); y1 = std::max(y1, p.y);
+    }
+    float size = std::max(x1 - x0, y1 - y0);
+    if (size < 1.f) return out;
+
+    float cell = std::max(size / cells, 3.f);
+    if (s.type == Stroke) cell = std::max(3.f, std::min(cell, s.thick * 1.5f));  // linee sottili
+    int cols = static_cast<int>(std::ceil((x1 - x0) / cell));
+    int rows = static_cast<int>(std::ceil((y1 - y0) / cell));
+    if (cols * rows > 40000) {  // troppo fitto: allarga le celle
+        cell *= std::sqrt(cols * rows / 40000.f);
+        cols = static_cast<int>(std::ceil((x1 - x0) / cell));
+        rows = static_cast<int>(std::ceil((y1 - y0) / cell));
+    }
+    if (cols < 1 || rows < 1) return out;
+
+    const int LEVELS = 4;
+    std::vector<int> grid(static_cast<size_t>(cols) * rows, -1);
+    for (int r = 0; r < rows; r++) for (int c = 0; c < cols; c++) {
+        CCPoint q = ccp(x0 + (c + .5f) * cell, y0 + (r + .5f) * cell);
+        for (int k = static_cast<int>(polys.size()) - 1; k >= 0; k--) {  // dalla faccia piu vicina
+            if (inside(polys[k].p, q)) {
+                float t = (polys[k].shade - .35f) / .65f;
+                grid[static_cast<size_t>(r) * cols + c] = std::clamp(static_cast<int>(t * (LEVELS - 1) + .5f), 0, LEVELS - 1);
+                break;
+            }
+        }
+    }
+    // unisce le celle vicine con la stessa tonalita in un solo rettangolo
+    for (int r = 0; r < rows; r++) {
+        int c = 0;
+        while (c < cols) {
+            int lvl = grid[static_cast<size_t>(r) * cols + c];
+            if (lvl < 0) { c++; continue; }
+            int e = c;
+            while (e + 1 < cols && grid[static_cast<size_t>(r) * cols + e + 1] == lvl) e++;
+            float mul = .35f + .65f * lvl / (LEVELS - 1);
+            Block b;
+            b.x = x0 + (c + e + 1) * .5f * cell;
+            b.y = y0 + (r + .5f) * cell;
+            b.w = (e - c + 1) * cell;
+            b.h = cell;
+            b.r = std::clamp(static_cast<int>(s.cr * mul + .5f), 0, 255);
+            b.g = std::clamp(static_cast<int>(s.cg * mul + .5f), 0, 255);
+            b.b = std::clamp(static_cast<int>(s.cb * mul + .5f), 0, 255);
+            out.push_back(b);
+            c = e + 1;
+        }
+    }
+    return out;
 }
 
 std::string saveKey(GJGameLevel* level) {
@@ -248,11 +331,11 @@ CCDrawNode* makeCanvas(CCNode* objectLayer) {
 // numeri dei pulsanti: 0..5 = aggiungi forma (stesso ordine di m3d::Type)
 enum Act {
     ToolBrush = 10, ToolSelect, ToolMove, ToolRotate, ToolHand,
-    PageShapes = 20, PageEdit, PageColor,
-    ActDuplicate = 30, ActDelete, ActUndo,
+    PageShapes = 20, PageEdit, PageColor, PageConvert,
+    ActDuplicate = 30, ActDelete, ActUndo, ConvSel, ConvAll,
     // ogni coppia: numero pari = meno, numero dispari = piu
     AdjSize = 100, AdjWidth = 102, AdjHeight = 104, AdjDepth = 106,
-    AdjMoveZ = 108, AdjRotY = 110, AdjRotX = 112, AdjRotZ = 114, AdjThick = 116,
+    AdjMoveZ = 108, AdjRotY = 110, AdjRotX = 112, AdjRotZ = 114, AdjThick = 116, AdjDetail = 118,
     Preset = 200
 };
 
@@ -269,13 +352,15 @@ class $modify(My3DEditorUI, EditorUI) {
         std::vector<std::vector<m3d::Shape>> history;
         CCDrawNode* canvas = nullptr;
         CCNode* panel = nullptr;
-        CCNode* pages[3] = {nullptr, nullptr, nullptr};
-        ButtonSprite* tabBtn[3] = {nullptr, nullptr, nullptr};
+        CCNode* pages[4] = {nullptr, nullptr, nullptr, nullptr};
+        ButtonSprite* tabBtn[4] = {nullptr, nullptr, nullptr, nullptr};
         std::vector<std::pair<int, ButtonSprite*>> toolBtn;
         ButtonSprite* toggleSpr = nullptr;
         Slider* sliders[3] = {nullptr, nullptr, nullptr};
         CCSprite* preview = nullptr;
         CCLabelBMFont* colorInfo = nullptr;
+        CCLabelBMFont* convInfo = nullptr;
+        CCLabelBMFont* detailLabel = nullptr;
         bool active = false;
         bool dragging = false;
         bool passing = false;
@@ -283,6 +368,7 @@ class $modify(My3DEditorUI, EditorUI) {
         int selected = -1;
         int tool = ToolSelect;
         int page = 0;
+        int detail = 1;  // 0 basso, 1 medio, 2 alto
         int cr = 170, cg = 170, cb = 175;  // colore per le nuove forme
         float thick = 5.f;
         CCPoint start;
@@ -374,9 +460,10 @@ class $modify(My3DEditorUI, EditorUI) {
         auto bar = CCMenu::create();
         bar->setPosition({0, 0});
         f->panel->addChild(bar, 5);
-        f->tabBtn[0] = addBtn(bar, "Forme", PageShapes, 38, PH - 14, .45f);
-        f->tabBtn[1] = addBtn(bar, "Modifica", PageEdit, 105, PH - 14, .45f);
-        f->tabBtn[2] = addBtn(bar, "Colore", PageColor, 172, PH - 14, .45f);
+        f->tabBtn[0] = addBtn(bar, "Forme", PageShapes, 27, PH - 14, .36f);
+        f->tabBtn[1] = addBtn(bar, "Modifica", PageEdit, 81, PH - 14, .36f);
+        f->tabBtn[2] = addBtn(bar, "Colore", PageColor, 135, PH - 14, .36f);
+        f->tabBtn[3] = addBtn(bar, "Livello", PageConvert, 186, PH - 14, .36f);
         addBtn(bar, "Annulla", ActUndo, 38, 14, .45f);
         addBtn(bar, "Duplica", ActDuplicate, 105, 14, .45f);
         addBtn(bar, "Elimina", ActDelete, 172, 14, .45f);
@@ -445,6 +532,21 @@ class $modify(My3DEditorUI, EditorUI) {
             p2.second->addChild(item);
         }
 
+        // ---- pagina 4: trasforma in oggetti veri del livello
+        auto p3 = makePage();
+        f->pages[3] = p3.first;
+        addLabel(p3.first, "Trasforma in oggetti veri", 10, PH - 34, .34f);
+        addLabel(p3.first, "del livello: cosi li vedono tutti.", 10, PH - 48, .27f);
+        addBtn(p3.second, "Forma scelta", ConvSel, 105, PH - 78, .5f);
+        addBtn(p3.second, "Tutte le forme", ConvAll, 105, PH - 104, .5f);
+        addLabel(p3.first, "Dettaglio", 10, PH - 134, .32f);
+        f->detailLabel = addLabel(p3.first, "", 78, PH - 134, .32f);
+        addBtn(p3.second, "-", AdjDetail, 150, PH - 134, .5f);
+        addBtn(p3.second, "+", AdjDetail + 1, 185, PH - 134, .5f);
+        addLabel(p3.first, "Dopo, la forma 3D sparisce", 10, PH - 156, .27f);
+        addLabel(p3.first, "e non si puo piu ruotare.", 10, PH - 170, .27f);
+        f->convInfo = addLabel(p3.first, "", 10, PH - 188, .3f);
+
         this->showPage(0);
     }
 
@@ -474,20 +576,23 @@ class $modify(My3DEditorUI, EditorUI) {
     void showPage(int page) {
         auto f = m_fields.self();
         f->page = page;
-        for (int i = 0; i < 3; i++) f->pages[i]->setVisible(i == page);
+        for (int i = 0; i < 4; i++) f->pages[i]->setVisible(i == page);
         this->updateUI();
     }
 
     // evidenzia i pulsanti attivi e allinea il selettore colore
     void updateUI() {
         auto f = m_fields.self();
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 4; i++) {
             f->tabBtn[i]->setColor(i == f->page ? ccc3(255, 255, 255) : ccc3(110, 110, 110));
         }
         for (auto& [tag, spr] : f->toolBtn) {
             spr->setColor(tag == f->tool ? ccc3(255, 255, 255) : ccc3(110, 110, 110));
         }
         f->toggleSpr->setColor(f->active ? ccc3(255, 200, 60) : ccc3(255, 255, 255));
+
+        static char const* const DETAIL_NAMES[3] = {"Basso", "Medio", "Alto"};
+        f->detailLabel->setString(DETAIL_NAMES[f->detail]);
 
         f->syncing = true;
         int r = f->cr, g = f->cg, b = f->cb;
@@ -553,6 +658,10 @@ class $modify(My3DEditorUI, EditorUI) {
 
     void adjust(int base, bool plus) {
         auto f = m_fields.self();
+        if (base == AdjDetail) {
+            f->detail = std::clamp(f->detail + (plus ? 1 : -1), 0, 2);
+            return;
+        }
         if (base == AdjThick) {
             f->thick = std::clamp(f->thick + (plus ? 2.f : -2.f), 2.f, 16.f);
             if (this->hasSelection() && f->shapes[f->selected].type == m3d::Stroke) {
@@ -580,6 +689,62 @@ class $modify(My3DEditorUI, EditorUI) {
         }
     }
 
+    // trasforma le forme 3D in blocchi veri di GD (senza collisione) colorati con i color trigger
+    void convert(bool all) {
+        auto f = m_fields.self();
+        std::vector<int> idx;
+        if (all) {
+            for (int i = 0; i < static_cast<int>(f->shapes.size()); i++) idx.push_back(i);
+        } else if (this->hasSelection()) {
+            idx.push_back(f->selected);
+        }
+        if (idx.empty()) {
+            f->convInfo->setString(all ? "Non ci sono forme" : "Scegli prima una forma");
+            return;
+        }
+
+        static const int DETAIL[3] = {16, 24, 36};
+        int channel = Mod::get()->getSavedValue<int>("next-channel", 800);
+        if (channel < 800 || channel > 999) channel = 800;
+        std::map<int, int> channels;  // colore -> canale colore
+        std::ostringstream str;
+        int blocks = 0, triggers = 0;
+
+        for (int i : idx) {
+            for (auto const& b : m3d::rasterize(f->shapes[i], DETAIL[f->detail])) {
+                int key = (b.r << 16) | (b.g << 8) | b.b;
+                auto it = channels.find(key);
+                if (it == channels.end()) {
+                    int ch = channel;
+                    channel = channel >= 999 ? 800 : channel + 1;
+                    it = channels.emplace(key, ch).first;
+                    // color trigger a inizio livello (prima della partenza)
+                    str << "1,899,2," << -45 - 30 * (triggers % 20) << ",3," << 15 + 30 * (triggers / 20)
+                        << ",7," << b.r << ",8," << b.g << ",9," << b.b << ",10,0,23," << ch << ",36,1;";
+                    triggers++;
+                }
+                int ch = it->second;
+                str << "1,1,2," << b.x << ",3," << b.y << ",21," << ch << ",22," << ch
+                    << ",128," << b.w / 30.f << ",129," << b.h / 30.f << ",121,1;";
+                blocks++;
+            }
+        }
+        if (blocks == 0) {
+            f->convInfo->setString("Niente da convertire");
+            return;
+        }
+
+        this->remember();
+        m_editorLayer->createObjectsFromString(str.str(), true, true);
+        Mod::get()->setSavedValue<int>("next-channel", channel);
+
+        // le forme convertite non servono piu come 3D
+        std::sort(idx.begin(), idx.end(), std::greater<int>());
+        for (int i : idx) f->shapes.erase(f->shapes.begin() + i);
+        f->selected = -1;
+        f->convInfo->setString(("Creati " + std::to_string(blocks) + " oggetti").c_str());
+    }
+
     void onButton(CCObject* sender) {
         auto f = m_fields.self();
         if (!f->active || f->dragging) return;
@@ -589,7 +754,7 @@ class $modify(My3DEditorUI, EditorUI) {
             this->addShape(tag);
         } else if (tag >= ToolBrush && tag <= ToolHand) {
             f->tool = tag;
-        } else if (tag >= PageShapes && tag <= PageColor) {
+        } else if (tag >= PageShapes && tag <= PageConvert) {
             this->showPage(tag - PageShapes);
         } else if (tag == ActUndo) {
             if (!f->history.empty()) {
@@ -611,8 +776,10 @@ class $modify(My3DEditorUI, EditorUI) {
                     f->selected = -1;
                 }
             }
-        } else if (tag >= AdjSize && tag <= AdjThick + 1) {
+        } else if (tag >= AdjSize && tag <= AdjDetail + 1) {
             this->adjust(tag - tag % 2, tag % 2 == 1);
+        } else if (tag == ConvSel || tag == ConvAll) {
+            this->convert(tag == ConvAll);
         } else if (tag >= Preset && tag < Preset + 12) {
             auto const& c = PRESETS[tag - Preset];
             if (this->hasSelection()) this->remember();
